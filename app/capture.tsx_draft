@@ -1,0 +1,458 @@
+import { useMutation, useQuery } from 'convex/react';
+import { CameraType, CameraView, useCameraPermissions } from 'expo-camera';
+import * as Haptics from 'expo-haptics';
+import * as ImagePicker from 'expo-image-picker';
+import { router, useLocalSearchParams } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Image,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  Animated,
+  Easing,
+  Dimensions,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import Svg, { Circle, Line } from 'react-native-svg';
+
+import { api } from '../convex/_generated/api';
+import { useVisaSnapStore } from '../store/visaSnapStore';
+
+const { width } = Dimensions.get('window');
+
+// ─── Face ID Style Guide Ring ──────────────────────────────────────────────────
+function GuideRing({ state }: { state: 'default' | 'active' | 'error' }) {
+  const spin = useRef(new Animated.Value(0)).current;
+  const colorAnim = useRef(new Animated.Value(0)).current;
+
+  // Rotation animation
+  useEffect(() => {
+    Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 20000, // Slow, breathing-like rotation
+        easing: Easing.linear,
+        useNativeDriver: true,
+      })
+    ).start();
+  }, [spin]);
+
+  // Color transition
+  useEffect(() => {
+    let toValue = 0;
+    if (state === 'active') toValue = 1;
+    if (state === 'error') toValue = 2;
+    
+    Animated.timing(colorAnim, {
+      toValue,
+      duration: 300,
+      useNativeDriver: false, // color interpolation requires false
+    }).start();
+  }, [state, colorAnim]);
+
+  const spinInterpolate = spin.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '360deg'],
+  });
+
+  const strokeColor = colorAnim.interpolate({
+    inputRange: [0, 1, 2],
+    outputRange: ['#333333', '#0099ff', '#D45847'], // Gray -> Blue -> Coral
+  });
+
+  const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+
+  return (
+    <Animated.View style={{ position: 'absolute', transform: [{ rotate: spinInterpolate }] }}>
+      <Svg height="280" width="280" viewBox="0 0 280 280">
+        <AnimatedCircle
+          cx="140"
+          cy="140"
+          r="125"
+          stroke={strokeColor}
+          strokeWidth="10"
+          strokeDasharray="6 22"
+          strokeLinecap="round"
+          fill="none"
+        />
+      </Svg>
+    </Animated.View>
+  );
+}
+
+export default function CaptureScreen() {
+  const { countryId } = useLocalSearchParams<{ countryId: string }>();
+  const country       = useQuery(api.countries.getById, countryId ? { id: countryId } : 'skip');
+  const createSession = useMutation(api.sessions.create);
+
+  const setSession       = useVisaSnapStore((s) => s.setSession);
+  const setOriginalImage = useVisaSnapStore((s) => s.setOriginalImage);
+
+  const [permission, requestPermission] = useCameraPermissions();
+  const [facing, setFacing]       = useState<CameraType>('front');
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  const cameraRef = useRef<CameraView>(null);
+
+  // Real-time Feedback State
+  const [feedbackMsg, setFeedbackMsg] = useState('Center your face');
+  const [validationState, setValidationState] = useState<'default' | 'active' | 'error'>('default');
+  const feedbackOpacity = useRef(new Animated.Value(1)).current;
+
+  // Mock real-time intelligence loop
+  useEffect(() => {
+    if (previewUri) return;
+    const messages = [
+      { msg: 'Center your face in the frame', state: 'default' },
+      { msg: 'Move slightly closer', state: 'error' },
+      { msg: 'Hold still...', state: 'active' },
+      { msg: 'Perfect alignment', state: 'active' },
+      { msg: 'Look directly at the camera', state: 'error' },
+    ] as const;
+    
+    let i = 0;
+    const t = setInterval(() => {
+      i = (i + 1) % messages.length;
+      Animated.sequence([
+        Animated.timing(feedbackOpacity, { toValue: 0, duration: 150, useNativeDriver: true }),
+        Animated.timing(feedbackOpacity, { toValue: 1, duration: 250, useNativeDriver: true })
+      ]).start();
+      
+      setTimeout(() => {
+        setFeedbackMsg(messages[i].msg);
+        setValidationState(messages[i].state);
+      }, 150);
+    }, 4500);
+
+    return () => clearInterval(t);
+  }, [previewUri, feedbackOpacity]);
+
+  // ── Camera handlers ────────────────────────────────────────────────────────
+  const handleCapture = useCallback(async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      const photo = await cameraRef.current?.takePictureAsync({ quality: 1, exif: false });
+      if (photo) setPreviewUri(photo.uri);
+    } catch {
+      Alert.alert('Error', 'Failed to capture photo. Please try again.');
+    }
+  }, []);
+
+  const handleUpload = useCallback(async () => {
+    const { granted } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!granted) {
+      Alert.alert('Permission required', 'Allow photo library access to upload a photo.');
+      return;
+    }
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: false,
+      quality: 1,
+    });
+    if (!result.canceled && result.assets[0]) {
+      setPreviewUri(result.assets[0].uri);
+    }
+  }, []);
+
+  const handleConfirm = useCallback(async () => {
+    if (!previewUri || !countryId) return;
+    setConfirming(true);
+    try {
+      const { sessionId } = await createSession({ countryId });
+      setSession(sessionId);
+      setOriginalImage(previewUri);
+      router.push({ pathname: '/result', params: { sessionId, countryId } });
+    } catch {
+      Alert.alert('Error', 'Could not create session. Check your connection.');
+    } finally {
+      setConfirming(false);
+    }
+  }, [previewUri, countryId, createSession, setSession, setOriginalImage]);
+
+  // ── Permission gate ────────────────────────────────────────────────────────
+  if (!permission) return <View style={styles.bgContainer} />;
+
+  if (!permission.granted) {
+    return (
+      <SafeAreaView style={styles.bgContainer}>
+        <View style={styles.permissionBody}>
+          <Text style={{ fontSize: 64 }}>📷</Text>
+          <Text style={styles.titleText}>Camera Access</Text>
+          <Text style={styles.subtitleText}>We need camera access to capture your photo.</Text>
+          <Pressable onPress={requestPermission} style={styles.primaryBtn}>
+            <Text style={styles.primaryBtnText}>Allow Camera</Text>
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // ── Photo Confirm State ────────────────────────────────────────────────────
+  if (previewUri) {
+    return (
+      <SafeAreaView style={styles.bgContainer}>
+        <View style={styles.header}>
+          <Pressable onPress={() => setPreviewUri(null)} style={styles.backBtn}>
+            <Text style={styles.backText}>Retake</Text>
+          </Pressable>
+        </View>
+        <View style={styles.previewContent}>
+          <View style={styles.card}>
+            <View style={styles.cameraMask}>
+              <Image source={{ uri: previewUri }} style={styles.camera} resizeMode="cover" />
+            </View>
+          </View>
+        </View>
+        <View style={styles.previewActions}>
+          <Pressable onPress={() => setPreviewUri(null)} style={styles.secondaryBtn}>
+            <Text style={styles.secondaryBtnText}>Try Again</Text>
+          </Pressable>
+          <Pressable onPress={handleConfirm} style={[styles.primaryBtn, confirming && { opacity: 0.7 }]} disabled={confirming}>
+            {confirming ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Use Photo</Text>}
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // ── Live Camera State ──────────────────────────────────────────────────────
+  return (
+    <SafeAreaView style={styles.bgContainer}>
+      
+      {/* Top Bar */}
+      <View style={styles.header}>
+        <Pressable onPress={() => router.back()} style={styles.backBtn}>
+          <Text style={styles.backIcon}>✕</Text>
+        </Pressable>
+        {country && (
+          <View style={styles.countryBadge}>
+            <Text style={styles.countryBadgeText}>{country.flag} {country.name}</Text>
+          </View>
+        )}
+        <Pressable onPress={() => {
+          Haptics.selectionAsync();
+          setFacing(f => f === 'front' ? 'back' : 'front');
+        }} style={styles.flipBtn}>
+          <Text style={styles.flipIcon}>🔄</Text>
+        </Pressable>
+      </View>
+
+      {/* Main Focus Area */}
+      <View style={styles.focusContainer}>
+        
+        {/* Black Camera Card */}
+        <View style={styles.card}>
+          {/* Inner Camera Mask */}
+          <View style={styles.cameraMask}>
+            <CameraView 
+              ref={cameraRef} 
+              style={styles.camera} 
+              facing={facing} 
+              animateShutter={false} 
+            />
+            {/* Subtle Inner Frame */}
+            <View style={styles.innerFrame} />
+            
+            {/* Head Tilt / Alignment Indicator */}
+            <View style={styles.tiltAxis}>
+              <Line x1="0" y1="1" x2="20" y2="1" stroke="rgba(255,255,255,0.4)" strokeWidth="2" />
+            </View>
+          </View>
+
+          {/* Outer Guide Ring */}
+          <View style={styles.ringContainer}>
+            <GuideRing state={validationState} />
+          </View>
+        </View>
+
+        {/* Real-time Feedback */}
+        <View style={styles.feedbackContainer}>
+          <Animated.Text style={[styles.feedbackText, { opacity: feedbackOpacity }]}>
+            {feedbackMsg}
+          </Animated.Text>
+        </View>
+
+      </View>
+
+      {/* Bottom Actions */}
+      <View style={styles.actionsContainer}>
+        {/* Shutter Button */}
+        <Pressable onPress={handleCapture} style={({ pressed }) => [styles.shutterBtn, pressed && { transform: [{ scale: 0.95 }] }]}>
+          <View style={styles.shutterInner} />
+        </Pressable>
+
+        {/* Secondary Action */}
+        <Pressable onPress={handleUpload} style={styles.uploadBtn}>
+          <Text style={styles.uploadBtnText}>Upload from gallery</Text>
+        </Pressable>
+      </View>
+
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  bgContainer: {
+    flex: 1,
+    backgroundColor: '#FAFAFA', // Light background matching Home
+  },
+  
+  // ── Header ──
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 24,
+    paddingVertical: 16,
+  },
+  backBtn: { padding: 8, marginLeft: -8 },
+  backIcon: { fontSize: 20, color: '#000' },
+  backText: { fontSize: 16, color: '#0099ff', fontWeight: '600' },
+  countryBadge: {
+    backgroundColor: '#fff',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 20,
+    shadowColor: '#000',
+    shadowOpacity: 0.05,
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  countryBadgeText: { fontSize: 14, fontWeight: '600', color: '#000' },
+  flipBtn: { padding: 8, marginRight: -8 },
+  flipIcon: { fontSize: 22 },
+
+  // ── Focus Area ──
+  focusContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingBottom: 20,
+  },
+  card: {
+    width: width * 0.88,
+    aspectRatio: 1,
+    backgroundColor: '#000000',
+    borderRadius: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    // Premium iOS Elevation
+    shadowColor: '#000',
+    shadowOpacity: 0.25,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 10 },
+    // Premium Android Elevation
+    elevation: 12,
+  },
+  cameraMask: {
+    width: width * 0.65,
+    height: width * 0.65,
+    borderRadius: width * 0.35,
+    overflow: 'hidden',
+    position: 'absolute',
+  },
+  camera: {
+    flex: 1,
+  },
+  innerFrame: {
+    position: 'absolute',
+    top: 0, left: 0, right: 0, bottom: 0,
+    borderRadius: width * 0.35,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.15)',
+  },
+  ringContainer: {
+    position: 'absolute',
+    width: 280,
+    height: 280,
+    alignItems: 'center',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+  },
+  tiltAxis: {
+    position: 'absolute',
+    top: 20,
+    alignSelf: 'center',
+  },
+
+  // ── Feedback ──
+  feedbackContainer: {
+    marginTop: 40,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  feedbackText: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#000',
+    letterSpacing: -0.3,
+  },
+
+  // ── Bottom Actions ──
+  actionsContainer: {
+    alignItems: 'center',
+    paddingBottom: 40,
+    gap: 24,
+  },
+  shutterBtn: {
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    backgroundColor: '#0099ff', // Framer Blue
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 4,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOpacity: 0.15,
+    shadowOffset: { width: 0, height: 6 },
+    shadowRadius: 10,
+    elevation: 6,
+  },
+  shutterInner: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    backgroundColor: 'transparent', // Transparent inner, solid blue fill overall
+  },
+  uploadBtn: {
+    paddingVertical: 12,
+    paddingHorizontal: 24,
+  },
+  uploadBtnText: {
+    fontSize: 15,
+    fontWeight: '500',
+    color: '#000',
+    opacity: 0.7,
+  },
+
+  // ── Permission / Previews ──
+  permissionBody: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 },
+  titleText: { fontSize: 24, fontWeight: '700', color: '#000' },
+  subtitleText: { fontSize: 16, color: '#666' },
+  primaryBtn: {
+    backgroundColor: '#0099ff',
+    paddingVertical: 16,
+    paddingHorizontal: 32,
+    borderRadius: 999,
+  },
+  primaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+  
+  previewContent: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  previewActions: { flexDirection: 'row', gap: 16, padding: 24 },
+  secondaryBtn: {
+    flex: 1,
+    backgroundColor: '#EBEBEB',
+    paddingVertical: 16,
+    borderRadius: 999,
+    alignItems: 'center',
+  },
+  secondaryBtnText: { color: '#000', fontSize: 16, fontWeight: '600' },
+});
